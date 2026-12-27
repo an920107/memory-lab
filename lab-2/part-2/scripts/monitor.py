@@ -2,8 +2,9 @@
 """
 Auto-reconnecting serial monitor for MSP-EXP430FR4133 backchannel UART (9600 8N1).
 Uses only Python standard library (termios/select) so no external packages are needed.
-Automatically reconnects when the LaunchPad USB cable is unplugged and plugged back in,
-making power-loss & FRAM recovery verification seamless.
+Supports Linux (/dev/ttyACM* matched via sysfs "MSP Application UART") and macOS
+(/dev/cu.usbmodem*). Automatically reconnects when the LaunchPad USB cable is
+unplugged and plugged back in, making power-loss & FRAM recovery verification seamless.
 """
 
 import glob
@@ -17,12 +18,28 @@ import time
 def find_uart_port(explicit_port=None):
     if explicit_port:
         return explicit_port if os.path.exists(explicit_port) else None
-    # On macOS, TI eZ-FET enumerates two cu.usbmodem* ports:
-    # the lower number is typically the Debug interface and the higher is Application UART1.
-    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
-    if not ports:
-        return None
-    return ports[-1]
+
+    # Linux: match the eZ-FET backchannel UART interface via sysfs descriptor.
+    for entry in sorted(glob.glob("/sys/class/tty/ttyACM*")):
+        iface_path = os.path.join(entry, "device", "interface")
+        try:
+            with open(iface_path, "r", encoding="utf-8", errors="ignore") as f:
+                if "MSP Application UART" in f.read():
+                    return f"/dev/{os.path.basename(entry)}"
+        except OSError:
+            continue
+
+    # Linux fallback: TI eZ-FET persistent symlink (if02 is typically Application UART).
+    by_id_ports = sorted(glob.glob("/dev/serial/by-id/*Texas_Instruments*MSP*if02"))
+    if by_id_ports:
+        return by_id_ports[0]
+
+    # macOS fallback: higher-numbered cu.usbmodem* is typically Application UART1.
+    mac_ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    if mac_ports:
+        return mac_ports[-1]
+
+    return None
 
 
 def configure_serial(fd, baud=termios.B9600):

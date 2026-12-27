@@ -1,0 +1,55 @@
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 3fe7e2a9bd29..359738f6aa0c 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -610,6 +610,13 @@ config MARVELL_CN10K_DPI
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called mrvl_cn10k_dpi.
+ 
++config HELLO_WORLD
++	tristate "Simple Hello World kernel module"
++	default y
++	help
++	  A simple Hello World kernel module that prints "Hello, world!"
++	  on initialization and "Goodbye, world!" on exit.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index a9f94525e181..9ac0349a2a86 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -72,3 +72,4 @@ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_NSM)		+= nsm.o
+ obj-$(CONFIG_MARVELL_CN10K_DPI)	+= mrvl_cn10k_dpi.o
+ obj-y				+= keba/
++obj-$(CONFIG_HELLO_WORLD)	+= hello_world.o
+diff --git a/drivers/misc/hello_world.c b/drivers/misc/hello_world.c
+new file mode 100644
+index 000000000000..727c68fcbfaa
+--- /dev/null
++++ b/drivers/misc/hello_world.c
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/kernel.h>
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("SquidSpirit");
++MODULE_DESCRIPTION("A simple Hello World module");
++
++static int __init hello_init(void)
++{
++	printk(KERN_INFO "Hello, world!\n");
++	return 0;
++}
++
++static void __exit hello_exit(void)
++{
++	printk(KERN_INFO "Goodbye, world!\n");
++}
++
++module_init(hello_init);
++module_exit(hello_exit);

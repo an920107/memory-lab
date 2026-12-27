@@ -1,0 +1,993 @@
+diff --git a/Kbuild b/Kbuild
+index 11bb91b..dfc2493 100644
+--- a/Kbuild
++++ b/Kbuild
+@@ -1,8 +1,9 @@
+ # Select one of the targets to build
+-CONFIG_NVMEVIRT_NVM := y
++#CONFIG_NVMEVIRT_NVM := y
+ #CONFIG_NVMEVIRT_SSD := y
+ #CONFIG_NVMEVIRT_ZNS := y
+ #CONFIG_NVMEVIRT_KV := y
++CONFIG_NVMEVIRT_MIXED := y
+ 
+ obj-m   := nvmev.o
+ nvmev-objs := main.o pci.o admin.o io.o dma.o
+@@ -21,3 +22,8 @@ nvmev-$(CONFIG_NVMEVIRT_ZNS) += ssd.o zns_ftl.o zns_read_write.o zns_mgmt_send.o
+ 
+ ccflags-$(CONFIG_NVMEVIRT_KV) += -DBASE_SSD=KV_PROTOTYPE
+ nvmev-$(CONFIG_NVMEVIRT_KV) += kv_ftl.o append_only.o bitmap.o
++
++# Lab 1: conventional FTL + ZNS in the same virtual controller
++ccflags-$(CONFIG_NVMEVIRT_MIXED) += -DBASE_SSD=LAB_MIXED
++nvmev-$(CONFIG_NVMEVIRT_MIXED) += ssd.o conv_ftl.o zns_ftl.o zns_read_write.o \
++	zns_mgmt_send.o zns_mgmt_recv.o channel_model.o pqueue/pqueue.o
+diff --git a/conv_ftl.c b/conv_ftl.c
+index 2ab43cc..8802b79 100644
+--- a/conv_ftl.c
++++ b/conv_ftl.c
+@@ -2,6 +2,8 @@
+ 
+ #include <linux/ktime.h>
+ #include <linux/sched/clock.h>
++#include <linux/seq_file.h>
++#include <linux/vmalloc.h>
+ 
+ #include "nvmev.h"
+ #include "conv_ftl.h"
+@@ -444,6 +446,50 @@ void conv_remove_namespace(struct nvmev_ns *ns)
+ 	ns->ftls = NULL;
+ }
+ 
++void conv_stats_dump(struct nvmev_ns *ns, struct seq_file *m)
++{
++	struct conv_ftl *conv_ftls = (struct conv_ftl *)ns->ftls;
++	u32 part, ch;
++
++	if (!conv_ftls)
++		return;
++
++	for (part = 0; part < ns->nr_parts; part++) {
++		struct ssd *ssd = conv_ftls[part].ssd;
++		struct ssdparams *spp = &ssd->sp;
++
++		for (ch = 0; ch < spp->nchs; ch++) {
++			struct ssd_channel *sdc = &ssd->ch[ch];
++			u32 gch = part * spp->nchs + ch;
++
++			seq_printf(m,
++				   "conv_chan: part=%u ch=%u gch=%u nand_ops=%llu nand_bytes=%llu busy_ns=%llu\n",
++				   part, ch, gch, atomic64_read(&sdc->stat_ops),
++				   atomic64_read(&sdc->stat_bytes),
++				   atomic64_read(&sdc->stat_busy_ns));
++		}
++	}
++}
++
++void conv_stats_reset(struct nvmev_ns *ns)
++{
++	struct conv_ftl *conv_ftls = (struct conv_ftl *)ns->ftls;
++	u32 part, ch;
++
++	if (!conv_ftls)
++		return;
++
++	for (part = 0; part < ns->nr_parts; part++) {
++		struct ssd *ssd = conv_ftls[part].ssd;
++
++		for (ch = 0; ch < ssd->sp.nchs; ch++) {
++			atomic64_set(&ssd->ch[ch].stat_ops, 0);
++			atomic64_set(&ssd->ch[ch].stat_bytes, 0);
++			atomic64_set(&ssd->ch[ch].stat_busy_ns, 0);
++		}
++	}
++}
++
+ static inline bool valid_ppa(struct conv_ftl *conv_ftl, struct ppa *ppa)
+ {
+ 	struct ssdparams *spp = &conv_ftl->ssd->sp;
+diff --git a/conv_ftl.h b/conv_ftl.h
+index 6d025f3..a7d5d93 100644
+--- a/conv_ftl.h
++++ b/conv_ftl.h
+@@ -75,4 +75,9 @@ void conv_remove_namespace(struct nvmev_ns *ns);
+ bool conv_proc_nvme_io_cmd(struct nvmev_ns *ns, struct nvmev_request *req,
+ 			   struct nvmev_result *ret);
+ 
++/* channel statistics used by the lab's /proc/nvmev/parallel */
++struct seq_file;
++void conv_stats_dump(struct nvmev_ns *ns, struct seq_file *m);
++void conv_stats_reset(struct nvmev_ns *ns);
++
+ #endif
+diff --git a/io.c b/io.c
+index b287fa1..42e22d5 100644
+--- a/io.c
++++ b/io.c
+@@ -59,6 +59,16 @@ static unsigned int __do_perform_io(int sqid, int sq_entry)
+ 	size_t nsid = cmd->nsid - 1; // 0-based
+ 	bool is_paddr_memremap = false;
+ 
++	switch (cmd->opcode) {
++	case nvme_cmd_read:
++	case nvme_cmd_write:
++	case nvme_cmd_zone_append:
++		break;
++	default:
++		/* Zone-management commands move their payload in their own handler. */
++		return 0;
++	}
++
+ 	offset = __cmd_io_offset(cmd);
+ 	length = __cmd_io_size(cmd);
+ 	remaining = length;
+@@ -571,9 +581,21 @@ static void __fill_cq_result(struct nvmev_io_work *w)
+ 	unsigned int result1 = w->result1;
+ 
+ 	struct nvmev_completion_queue *cq = nvmev_vdev->cqes[cqid];
++	struct nvmev_submission_queue *sq = nvmev_vdev->sqes[sqid];
+ 	struct nvme_completion *cqe;
++	struct nvmev_ns *ns;
+ 	int cq_head;
+ 
++	if (sq && status == NVME_SC_SUCCESS) {
++		u32 nsid = sq_entry(sq_entry).common.nsid;
++
++		if (nsid >= 1 && nsid <= nvmev_vdev->nr_ns) {
++			ns = &nvmev_vdev->ns[nsid - 1];
++			if (ns->complete_io_cmd)
++				ns->complete_io_cmd(ns, &sq_entry(sq_entry));
++		}
++	}
++
+ 	spin_lock(&cq->entry_lock);
+ 	cq_head = cq->cq_head;
+ 	cqe = &cq_entry(cq_head);
+diff --git a/main.c b/main.c
+index b048f78..5589c82 100644
+--- a/main.c
++++ b/main.c
+@@ -72,9 +72,12 @@ static unsigned int io_unit_shift = 12;
+ 
+ static char *cpus;
+ static unsigned int debug = 0;
++unsigned int stats_interval_ms = 1000;
+ 
+ int io_using_dma = false;
+ 
++static void nvmev_stats_tick(void);
++
+ static int set_parse_mem_param(const char *val, const struct kernel_param *kp)
+ {
+ 	unsigned long *arg = (unsigned long *)kp->arg;
+@@ -110,6 +113,9 @@ MODULE_PARM_DESC(io_unit_shift, "Size of each I/O unit (2^)");
+ module_param(cpus, charp, 0444);
+ MODULE_PARM_DESC(cpus, "CPU list for process, completion(int.) threads, Seperated by Comma(,)");
+ module_param(debug, uint, 0644);
++module_param(stats_interval_ms, uint, 0644);
++MODULE_PARM_DESC(stats_interval_ms,
++		 "Parallelism statistics interval in milliseconds (0 disables)");
+ 
+ // Returns true if an event is processed
+ static bool nvmev_proc_dbs(void)
+@@ -178,6 +184,8 @@ static int nvmev_dispatcher(void *data)
+ 		if (nvmev_proc_dbs())
+ 			last_dispatched_time = jiffies;
+ 
++		nvmev_stats_tick();
++
+ 		if (CONFIG_NVMEVIRT_IDLE_TIMEOUT != 0 &&
+ 		    time_after(jiffies, last_dispatched_time + (CONFIG_NVMEVIRT_IDLE_TIMEOUT * HZ)))
+ 			schedule_timeout_interruptible(1);
+@@ -293,6 +301,55 @@ static void __print_perf_configs(void)
+ #endif
+ }
+ 
++static void nvmev_stats_tick(void)
++{
++#if (BASE_SSD == LAB_MIXED)
++	int i;
++
++	if (!stats_interval_ms || !nvmev_vdev->ns)
++		return;
++
++	for (i = 0; i < nvmev_vdev->nr_ns; i++) {
++		struct nvmev_ns *ns = &nvmev_vdev->ns[i];
++
++		if (ns->csi == NVME_CSI_ZNS)
++			zns_stats_tick(ns);
++	}
++#endif
++}
++
++static void nvmev_dump_parallel(struct seq_file *m)
++{
++#if (BASE_SSD == LAB_MIXED)
++	int i;
++
++	for (i = 0; i < nvmev_vdev->nr_ns; i++) {
++		struct nvmev_ns *ns = &nvmev_vdev->ns[i];
++
++		if (ns->csi == NVME_CSI_ZNS)
++			zns_stats_dump(ns, m);
++		else
++			conv_stats_dump(ns, m);
++	}
++#endif
++}
++
++static void nvmev_reset_parallel(void)
++{
++#if (BASE_SSD == LAB_MIXED)
++	int i;
++
++	for (i = 0; i < nvmev_vdev->nr_ns; i++) {
++		struct nvmev_ns *ns = &nvmev_vdev->ns[i];
++
++		if (ns->csi == NVME_CSI_ZNS)
++			zns_stats_reset(ns);
++		else
++			conv_stats_reset(ns);
++	}
++#endif
++}
++
+ static int __get_nr_entries(int dbs_idx, int queue_size)
+ {
+ 	int diff = nvmev_vdev->dbs[dbs_idx] - nvmev_vdev->old_dbs[dbs_idx];
+@@ -341,6 +398,8 @@ static int __proc_file_read(struct seq_file *m, void *data)
+ 		}
+ 		seq_printf(m, "total: %u %u %u %llu\n", nr_in_flight, nr_dispatch, nr_dispatched,
+ 			   total_io);
++	} else if (strcmp(filename, "parallel") == 0) {
++		nvmev_dump_parallel(m);
+ 	} else if (strcmp(filename, "debug") == 0) {
+ 		/* Left for later use */
+ 	}
+@@ -391,6 +450,8 @@ static ssize_t __proc_file_write(struct file *file, const char __user *buf, size
+ 
+ 			memset(&sq->stat, 0x00, sizeof(sq->stat));
+ 		}
++	} else if (!strcmp(filename, "parallel")) {
++		nvmev_reset_parallel();
+ 	} else if (!strcmp(filename, "debug")) {
+ 		/* Left for later use */
+ 	}
+@@ -449,6 +510,8 @@ static void NVMEV_STORAGE_INIT(struct nvmev_dev *nvmev_vdev)
+ 		proc_create("io_units", 0664, nvmev_vdev->proc_root, &proc_file_fops);
+ 	nvmev_vdev->proc_stat = proc_create("stat", 0444, nvmev_vdev->proc_root, &proc_file_fops);
+ 	nvmev_vdev->proc_debug = proc_create("debug", 0444, nvmev_vdev->proc_root, &proc_file_fops);
++	nvmev_vdev->proc_parallel =
++		proc_create("parallel", 0664, nvmev_vdev->proc_root, &proc_file_fops);
+ }
+ 
+ static void NVMEV_STORAGE_FINAL(struct nvmev_dev *nvmev_vdev)
+@@ -458,6 +521,7 @@ static void NVMEV_STORAGE_FINAL(struct nvmev_dev *nvmev_vdev)
+ 	remove_proc_entry("io_units", nvmev_vdev->proc_root);
+ 	remove_proc_entry("stat", nvmev_vdev->proc_root);
+ 	remove_proc_entry("debug", nvmev_vdev->proc_root);
++	remove_proc_entry("parallel", nvmev_vdev->proc_root);
+ 
+ 	remove_proc_entry("nvmev", NULL);
+ 
+@@ -523,14 +587,32 @@ static void NVMEV_NAMESPACE_INIT(struct nvmev_dev *nvmev_vdev)
+ 	int i;
+ 	unsigned long long size;
+ 
+-	struct nvmev_ns *ns = kmalloc(sizeof(struct nvmev_ns) * nr_ns, GFP_KERNEL);
++	struct nvmev_ns *ns = kzalloc(sizeof(struct nvmev_ns) * nr_ns, GFP_KERNEL);
+ 
+ 	for (i = 0; i < nr_ns; i++) {
+ 		if (NS_CAPACITY(i) == 0)
+-			size = remaining_capacity;
++			size = remaining_capacity / (nr_ns - i);
+ 		else
+ 			size = min(NS_CAPACITY(i), remaining_capacity);
+ 
++#ifdef ZONE_SIZE
++		if (NS_SSD_TYPE(i) == SSD_TYPE_ZNS)
++			size = round_down(size, (unsigned long long)ZONE_SIZE);
++#endif
++		if (size == 0) {
++			NVMEV_ERROR("Not enough storage for namespace %d\n", i);
++			kfree(ns);
++			return;
++		}
++
++#if (BASE_SSD == LAB_MIXED)
++		if (NS_SSD_TYPE(i) == SSD_TYPE_CONV)
++			conv_init_namespace(&ns[i], i, size, ns_addr, disp_no);
++		else if (NS_SSD_TYPE(i) == SSD_TYPE_ZNS)
++			zns_init_namespace(&ns[i], i, size, ns_addr, disp_no);
++		else
++			BUG_ON(1);
++#else
+ 		if (NS_SSD_TYPE(i) == SSD_TYPE_NVM)
+ 			simple_init_namespace(&ns[i], i, size, ns_addr, disp_no);
+ 		else if (NS_SSD_TYPE(i) == SSD_TYPE_CONV)
+@@ -541,6 +623,7 @@ static void NVMEV_NAMESPACE_INIT(struct nvmev_dev *nvmev_vdev)
+ 			kv_init_namespace(&ns[i], i, size, ns_addr, disp_no);
+ 		else
+ 			BUG_ON(1);
++#endif
+ 
+ 		remaining_capacity -= size;
+ 		ns_addr += size;
+@@ -559,6 +642,14 @@ static void NVMEV_NAMESPACE_FINAL(struct nvmev_dev *nvmev_vdev)
+ 	int i;
+ 
+ 	for (i = 0; i < nr_ns; i++) {
++#if (BASE_SSD == LAB_MIXED)
++		if (NS_SSD_TYPE(i) == SSD_TYPE_CONV)
++			conv_remove_namespace(&ns[i]);
++		else if (NS_SSD_TYPE(i) == SSD_TYPE_ZNS)
++			zns_remove_namespace(&ns[i]);
++		else
++			BUG_ON(1);
++#else
+ 		if (NS_SSD_TYPE(i) == SSD_TYPE_NVM)
+ 			simple_remove_namespace(&ns[i]);
+ 		else if (NS_SSD_TYPE(i) == SSD_TYPE_CONV)
+@@ -569,6 +660,7 @@ static void NVMEV_NAMESPACE_FINAL(struct nvmev_dev *nvmev_vdev)
+ 			kv_remove_namespace(&ns[i]);
+ 		else
+ 			BUG_ON(1);
++#endif
+ 	}
+ 
+ 	kfree(ns);
+@@ -594,6 +686,9 @@ static void __print_base_config(void)
+ 	case WD_ZN540:
+ 		type = "WD ZN540 ZNS SSD";
+ 		break;
++	case LAB_MIXED:
++		type = "Lab Mixed (Conventional FTL + ZNS)";
++		break;
+ 	}
+ 
+ 	NVMEV_INFO("Version %x.%x for >> %s <<\n",
+diff --git a/nvmev.h b/nvmev.h
+index 8ca9b6e..ec0ac21 100644
+--- a/nvmev.h
++++ b/nvmev.h
+@@ -259,6 +259,7 @@ struct nvmev_dev {
+ 	struct proc_dir_entry *proc_io_units;
+ 	struct proc_dir_entry *proc_stat;
+ 	struct proc_dir_entry *proc_debug;
++	struct proc_dir_entry *proc_parallel;
+ 
+ 	unsigned long long *io_unit_stat;
+ };
+@@ -288,6 +289,9 @@ struct nvmev_ns {
+ 	bool (*proc_io_cmd)(struct nvmev_ns *ns, struct nvmev_request *req,
+ 			    struct nvmev_result *ret);
+ 
++	/*optional host-visible completion handler (used by parallelism stats)*/
++	void (*complete_io_cmd)(struct nvmev_ns *ns, struct nvme_command *cmd);
++
+ 	/*specific CSS io command identifier*/
+ 	bool (*identify_io_cmd)(struct nvmev_ns *ns, struct nvme_command cmd);
+ 	/*specific CSS io command processor*/
+diff --git a/ssd.c b/ssd.c
+index bc91f58..518cd8f 100644
+--- a/ssd.c
++++ b/ssd.c
+@@ -267,6 +267,21 @@ static void ssd_init_ch(struct ssd_channel *ch, struct ssdparams *spp)
+ 
+ 	/* Add firmware overhead */
+ 	ch->perf_model->xfer_lat += (spp->fw_ch_xfer_lat * UNIT_XFER_SIZE / KB(4));
++
++	atomic64_set(&ch->stat_ops, 0);
++	atomic64_set(&ch->stat_bytes, 0);
++	atomic64_set(&ch->stat_busy_ns, 0);
++}
++
++static inline void __account_channel_xfer(struct ssd_channel *ch, uint64_t bytes)
++{
++	if (!bytes)
++		return;
++
++	atomic64_inc(&ch->stat_ops);
++	atomic64_add(bytes, &ch->stat_bytes);
++	atomic64_add(DIV_ROUND_UP(bytes, UNIT_XFER_SIZE) * ch->perf_model->xfer_lat,
++		     &ch->stat_busy_ns);
+ }
+ 
+ static void ssd_remove_ch(struct ssd_channel *ch)
+@@ -403,6 +418,7 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
+ 		while (remaining) {
+ 			xfer_size = min(remaining, (uint64_t)spp->max_ch_xfer_size);
+ 			chnl_etime = chmodel_request(ch->perf_model, chnl_stime, xfer_size);
++			__account_channel_xfer(ch, xfer_size);
+ 
+ 			if (ncmd->interleave_pci_dma) { /* overlap pci transfer with nand ch transfer*/
+ 				completed_time = ssd_advance_pcie(ssd, chnl_etime, xfer_size);
+@@ -422,6 +438,7 @@ uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd)
+ 		chnl_stime = max(lun->next_lun_avail_time, cmd_stime);
+ 
+ 		chnl_etime = chmodel_request(ch->perf_model, chnl_stime, ncmd->xfer_size);
++		__account_channel_xfer(ch, ncmd->xfer_size);
+ 
+ 		/* write: then do NAND program */
+ 		nand_stime = chnl_etime;
+diff --git a/ssd.h b/ssd.h
+index 0f2785c..2bfb6ad 100644
+--- a/ssd.h
++++ b/ssd.h
+@@ -4,6 +4,7 @@
+ #define _NVMEVIRT_SSD_H
+ 
+ #include <linux/types.h>
++#include <linux/atomic.h>
+ #include "pqueue/pqueue.h"
+ #include "ssd_config.h"
+ #include "channel_model.h"
+@@ -116,6 +117,11 @@ struct ssd_channel {
+ 	int nluns;
+ 	uint64_t gc_endtime;
+ 	struct channel_model *perf_model;
++
++	/* cumulative NAND channel statistics for the lab */
++	atomic64_t stat_ops;
++	atomic64_t stat_bytes;
++	atomic64_t stat_busy_ns;
+ };
+ 
+ struct ssd_pcie {
+diff --git a/ssd_config.h b/ssd_config.h
+index 2c661e8..4467b6e 100644
+--- a/ssd_config.h
++++ b/ssd_config.h
+@@ -9,6 +9,7 @@
+ #define ZNS_PROTOTYPE 2
+ #define KV_PROTOTYPE 3
+ #define WD_ZN540 4
++#define LAB_MIXED 5
+ 
+ /* SSD Type */
+ #define SSD_TYPE_NVM 0
+@@ -237,6 +238,80 @@ static_assert((ZONE_SIZE % DIES_PER_ZONE) == 0);
+ #define ZRWA_SIZE (0)
+ #define ZRWA_BUFFER_SIZE (0)
+ 
++#define LBA_BITS (9)
++#define LBA_SIZE (1 << LBA_BITS)
++
++#elif (BASE_SSD == LAB_MIXED)
++/*
++ * Lab 1 mixed device: one conventional-FTL namespace and one ZNS
++ * namespace behind a single virtual NVMe controller.
++ *
++ * Both namespaces share the same NAND geometry and timing so that the
++ * comparison isolates the FTL/ZNS difference instead of the difference
++ * between two unrelated SSD models.
++ */
++#define NR_NAMESPACES 2
++
++#define NS_SSD_TYPE_0 SSD_TYPE_CONV
++#define NS_CAPACITY_0 (0)
++#define NS_SSD_TYPE_1 SSD_TYPE_ZNS
++#define NS_CAPACITY_1 (0)
++
++#define MDTS (6)
++#define CELL_MODE (CELL_MODE_TLC)
++
++#define SSD_PARTITIONS (4)
++#define NAND_CHANNELS (8)
++#define LUNS_PER_NAND_CH (8)
++#define PLNS_PER_LUN (1)
++
++#define FLASH_PAGE_SIZE KB(32)
++#define ONESHOT_PAGE_SIZE (FLASH_PAGE_SIZE * 2)
++static_assert((ONESHOT_PAGE_SIZE % FLASH_PAGE_SIZE) == 0);
++
++#define MAX_CH_XFER_SIZE KB(32)
++#define WRITE_UNIT_SIZE (512)
++
++#define NAND_CHANNEL_BANDWIDTH (800ull) //MB/s
++#define PCIE_BANDWIDTH (3200ull) //MB/s
++
++#define NAND_4KB_READ_LATENCY_LSB (25485)
++#define NAND_4KB_READ_LATENCY_MSB (25485)
++#define NAND_4KB_READ_LATENCY_CSB (25485)
++#define NAND_READ_LATENCY_LSB (40950)
++#define NAND_READ_LATENCY_MSB (40950)
++#define NAND_READ_LATENCY_CSB (40950)
++#define NAND_PROG_LATENCY (1913640)
++#define NAND_ERASE_LATENCY (0)
++
++#define FW_4KB_READ_LATENCY (37540 - 7390 + 2000)
++#define FW_READ_LATENCY (37540 - 7390 + 2000)
++#define FW_WBUF_LATENCY0 (0)
++#define FW_WBUF_LATENCY1 (0)
++#define FW_CH_XFER_LATENCY (413)
++#define OP_AREA_PERCENT (0.07)
++
++#define GLOBAL_WB_SIZE (NAND_CHANNELS * LUNS_PER_NAND_CH * ONESHOT_PAGE_SIZE * 2)
++#define ZONE_WB_SIZE (0)
++#define WRITE_EARLY_COMPLETION 1
++
++/*
++ * One die per zone keeps the zone -> channel mapping simple:
++ * zone z is served by die (z mod tt_luns), i.e. channel z mod 8.
++ * A 16 MiB zone therefore gives 512 zones on an 8 GiB ZNS namespace.
++ */
++#define DIES_PER_ZONE (1)
++#define ZONE_SIZE MB(16)
++#define BLKS_PER_PLN 0
++#define BLK_SIZE (ZONE_SIZE / DIES_PER_ZONE)
++static_assert((ZONE_SIZE % DIES_PER_ZONE) == 0);
++
++/* For ZRWA */
++#define MAX_ZRWA_ZONES (0)
++#define ZRWAFG_SIZE (0)
++#define ZRWA_SIZE (0)
++#define ZRWA_BUFFER_SIZE (0)
++
+ #define LBA_BITS (9)
+ #define LBA_SIZE (1 << LBA_BITS)
+ #endif
+diff --git a/zns_ftl.c b/zns_ftl.c
+index 8d1b758..5564859 100644
+--- a/zns_ftl.c
++++ b/zns_ftl.c
+@@ -2,11 +2,15 @@
+ 
+ #include <linux/ktime.h>
+ #include <linux/sched/clock.h>
++#include <linux/jiffies.h>
++#include <linux/seq_file.h>
+ 
+ #include "nvmev.h"
+ #include "ssd.h"
+ #include "zns_ftl.h"
+ 
++extern unsigned int stats_interval_ms;
++
+ static void __init_descriptor(struct zns_ftl *zns_ftl)
+ {
+ 	struct zone_descriptor *zone_descs;
+@@ -59,6 +63,13 @@ static void __remove_descriptor(struct zns_ftl *zns_ftl)
+ 
+ 	kfree(zns_ftl->report_buffer);
+ 	kfree(zns_ftl->zone_descs);
++
++	kfree(zns_ftl->stats.zone_ios);
++	kfree(zns_ftl->stats.zone_bytes);
++	kfree(zns_ftl->stats.zone_out);
++	kfree(zns_ftl->stats.chan_ios);
++	kfree(zns_ftl->stats.chan_bytes);
++	kfree(zns_ftl->stats.chan_out);
+ }
+ 
+ static void __init_resource(struct zns_ftl *zns_ftl)
+@@ -118,6 +129,297 @@ static void zns_init_ftl(struct zns_ftl *zns_ftl, struct znsparams *zpp, struct
+ 
+ 	__init_descriptor(zns_ftl);
+ 	__init_resource(zns_ftl);
++
++	spin_lock_init(&zns_ftl->stats.lock);
++	zns_ftl->stats.zone_ios =
++		kcalloc(zpp->nr_zones, sizeof(u64), GFP_KERNEL);
++	zns_ftl->stats.zone_bytes =
++		kcalloc(zpp->nr_zones, sizeof(u64), GFP_KERNEL);
++	zns_ftl->stats.zone_out =
++		kcalloc(zpp->nr_zones, sizeof(u32), GFP_KERNEL);
++	zns_ftl->stats.chan_ios =
++		kcalloc(ssd->sp.nchs, sizeof(u64), GFP_KERNEL);
++	zns_ftl->stats.chan_bytes =
++		kcalloc(ssd->sp.nchs, sizeof(u64), GFP_KERNEL);
++	zns_ftl->stats.chan_out =
++		kcalloc(ssd->sp.nchs, sizeof(u32), GFP_KERNEL);
++	zns_ftl->stats.last_jiffies = jiffies;
++}
++
++void zns_stats_begin(struct nvmev_ns *ns, uint32_t zid, uint64_t bytes)
++{
++	struct zns_ftl *zns_ftl;
++	struct zns_stats *st;
++	uint32_t ch;
++
++	if (!ns || ns->csi != NVME_CSI_ZNS)
++		return;
++
++	zns_ftl = (struct zns_ftl *)ns->ftls;
++	if (!zns_ftl || zid >= zns_ftl->zp.nr_zones)
++		return;
++	st = &zns_ftl->stats;
++	ch = zns_zone_to_channel(zns_ftl, zid);
++	if (ch >= zns_ftl->ssd->sp.nchs)
++		return;
++
++	spin_lock(&st->lock);
++	st->zone_out[zid]++;
++	if (st->zone_out[zid] == 1) {
++		st->active_zones++;
++		if (st->active_zones > st->max_active_zones)
++			st->max_active_zones = st->active_zones;
++		if (st->active_zones > st->interval_max_zones)
++			st->interval_max_zones = st->active_zones;
++	}
++
++	st->chan_out[ch]++;
++	if (st->chan_out[ch] == 1) {
++		st->active_channels++;
++		if (st->active_channels > st->max_active_channels)
++			st->max_active_channels = st->active_channels;
++		if (st->active_channels > st->interval_max_channels)
++			st->interval_max_channels = st->active_channels;
++	}
++
++	st->zone_ios[zid]++;
++	st->zone_bytes[zid] += bytes;
++	st->chan_ios[ch] += bytes;
++	st->chan_bytes[ch] += bytes;
++	st->total_ios++;
++	st->total_bytes += bytes;
++	st->interval_ios++;
++	st->interval_bytes += bytes;
++	spin_unlock(&st->lock);
++}
++
++void zns_stats_end(struct nvmev_ns *ns, uint32_t zid)
++{
++	struct zns_ftl *zns_ftl;
++	struct zns_stats *st;
++	uint32_t ch;
++
++	if (!ns || ns->csi != NVME_CSI_ZNS)
++		return;
++
++	zns_ftl = (struct zns_ftl *)ns->ftls;
++	if (!zns_ftl || zid >= zns_ftl->zp.nr_zones)
++		return;
++	st = &zns_ftl->stats;
++	ch = zns_zone_to_channel(zns_ftl, zid);
++	if (ch >= zns_ftl->ssd->sp.nchs)
++		return;
++
++	spin_lock(&st->lock);
++	if (st->zone_out[zid]) {
++		st->zone_out[zid]--;
++		if (st->zone_out[zid] == 0 && st->active_zones)
++			st->active_zones--;
++	}
++	if (st->chan_out[ch]) {
++		st->chan_out[ch]--;
++		if (st->chan_out[ch] == 0 && st->active_channels)
++			st->active_channels--;
++	}
++	spin_unlock(&st->lock);
++}
++
++void zns_complete_io_cmd(struct nvmev_ns *ns, struct nvme_command *cmd)
++{
++	struct zns_ftl *zns_ftl;
++	uint32_t zid;
++
++	if (!ns || ns->csi != NVME_CSI_ZNS || !cmd)
++		return;
++
++	zns_ftl = (struct zns_ftl *)ns->ftls;
++	if (!zns_ftl)
++		return;
++
++	switch (cmd->common.opcode) {
++	case nvme_cmd_read:
++	case nvme_cmd_write:
++	case nvme_cmd_zone_append:
++		zid = lba_to_zone(zns_ftl, cmd->rw.slba);
++		zns_stats_end(ns, zid);
++		break;
++	default:
++		break;
++	}
++}
++
++void zns_stats_tick(struct nvmev_ns *ns)
++{
++	struct zns_ftl *zns_ftl;
++	struct zns_stats *st;
++	unsigned long interval;
++	u64 avg_zones, avg_channels;
++	u32 cur_zones, cur_channels, max_zones, max_channels;
++	u64 interval_ios, interval_bytes;
++
++	if (!ns || ns->csi != NVME_CSI_ZNS)
++		return;
++
++	zns_ftl = (struct zns_ftl *)ns->ftls;
++	if (!zns_ftl)
++		return;
++	st = &zns_ftl->stats;
++
++	if (!stats_interval_ms)
++		return;
++
++	interval = msecs_to_jiffies(stats_interval_ms);
++	if (!time_after(jiffies, st->last_jiffies + interval))
++		return;
++
++	spin_lock(&st->lock);
++	st->interval_sum_zones += st->active_zones;
++	st->interval_sum_channels += st->active_channels;
++	st->interval_samples++;
++
++	avg_zones = st->interval_sum_zones / max_t(u64, st->interval_samples, 1);
++	avg_channels = st->interval_sum_channels / max_t(u64, st->interval_samples, 1);
++	cur_zones = st->active_zones;
++	cur_channels = st->active_channels;
++	max_zones = st->interval_max_zones;
++	max_channels = st->interval_max_channels;
++	interval_ios = st->interval_ios;
++	interval_bytes = st->interval_bytes;
++
++	st->interval_sum_zones = 0;
++	st->interval_sum_channels = 0;
++	st->interval_samples = 0;
++	st->interval_max_zones = st->active_zones;
++	st->interval_max_channels = st->active_channels;
++	st->interval_ios = 0;
++	st->interval_bytes = 0;
++	st->last_jiffies = jiffies;
++	spin_unlock(&st->lock);
++
++	NVMEV_INFO("ZNS parallel: az cur=%u avg=%llu max=%u | ac cur=%u avg=%llu max=%u | ios=%llu bytes=%llu\n",
++		   cur_zones, avg_zones, max_zones, cur_channels, avg_channels,
++		   max_channels, interval_ios, interval_bytes);
++}
++
++void zns_stats_dump(struct nvmev_ns *ns, struct seq_file *m)
++{
++	struct zns_ftl *zns_ftl;
++	struct zns_stats *st;
++	u64 *zone_ios = NULL, *zone_bytes = NULL;
++	u64 *chan_ios = NULL, *chan_bytes = NULL;
++	u32 *chan_out = NULL;
++	u32 nr_zones, nchs, zid, ch;
++	u64 total_ios, total_bytes;
++	u32 active_zones, max_active_zones, active_channels, max_active_channels;
++	int i;
++
++	if (!ns || ns->csi != NVME_CSI_ZNS)
++		return;
++
++	zns_ftl = (struct zns_ftl *)ns->ftls;
++	if (!zns_ftl)
++		return;
++	st = &zns_ftl->stats;
++	nr_zones = zns_ftl->zp.nr_zones;
++	nchs = zns_ftl->ssd->sp.nchs;
++
++	zone_ios = kmalloc_array(nr_zones, sizeof(u64), GFP_KERNEL);
++	zone_bytes = kmalloc_array(nr_zones, sizeof(u64), GFP_KERNEL);
++	chan_ios = kmalloc_array(nchs, sizeof(u64), GFP_KERNEL);
++	chan_bytes = kmalloc_array(nchs, sizeof(u64), GFP_KERNEL);
++	chan_out = kmalloc_array(nchs, sizeof(u32), GFP_KERNEL);
++	if (!zone_ios || !zone_bytes || !chan_ios || !chan_bytes || !chan_out)
++		goto out;
++
++	spin_lock(&st->lock);
++	total_ios = st->total_ios;
++	total_bytes = st->total_bytes;
++	active_zones = st->active_zones;
++	max_active_zones = st->max_active_zones;
++	active_channels = st->active_channels;
++	max_active_channels = st->max_active_channels;
++	memcpy(zone_ios, st->zone_ios, nr_zones * sizeof(u64));
++	memcpy(zone_bytes, st->zone_bytes, nr_zones * sizeof(u64));
++	memcpy(chan_ios, st->chan_ios, nchs * sizeof(u64));
++	memcpy(chan_bytes, st->chan_bytes, nchs * sizeof(u64));
++	memcpy(chan_out, st->chan_out, nchs * sizeof(u32));
++	spin_unlock(&st->lock);
++
++	seq_printf(m,
++		   "zns: zones=%u channels=%u total_ios=%llu total_bytes=%llu active_zones=%u max_active_zones=%u active_channels=%u max_active_channels=%u\n",
++		   nr_zones, nchs, total_ios, total_bytes, active_zones, max_active_zones,
++		   active_channels, max_active_channels);
++
++	for (ch = 0; ch < nchs; ch++) {
++		struct ssd_channel *sdc = &zns_ftl->ssd->ch[ch];
++		u64 busy = atomic64_read(&sdc->stat_busy_ns);
++		u64 nand_ops = atomic64_read(&sdc->stat_ops);
++		u64 nand_bytes = atomic64_read(&sdc->stat_bytes);
++
++		seq_printf(m,
++			   "zns_chan: ch=%u host_ios=%llu host_bytes=%llu nand_ops=%llu nand_bytes=%llu busy_ns=%llu out=%u\n",
++			   ch, chan_ios[ch], chan_bytes[ch], nand_ops, nand_bytes, busy,
++			   chan_out[ch]);
++	}
++
++	for (zid = 0; zid < nr_zones; zid++) {
++		if (!zone_ios[zid] && !zone_bytes[zid])
++			continue;
++		seq_printf(m, "zns_zone: zid=%u ios=%llu bytes=%llu out=%u\n", zid,
++			   zone_ios[zid], zone_bytes[zid],
++			   zns_ftl->stats.zone_out[zid]);
++	}
++
++out:
++	kfree(zone_ios);
++	kfree(zone_bytes);
++	kfree(chan_ios);
++	kfree(chan_bytes);
++	kfree(chan_out);
++}
++
++void zns_stats_reset(struct nvmev_ns *ns)
++{
++	struct zns_ftl *zns_ftl;
++	struct zns_stats *st;
++	u32 i;
++
++	if (!ns || ns->csi != NVME_CSI_ZNS)
++		return;
++
++	zns_ftl = (struct zns_ftl *)ns->ftls;
++	if (!zns_ftl)
++		return;
++	st = &zns_ftl->stats;
++
++	spin_lock(&st->lock);
++	memset(st->zone_ios, 0, zns_ftl->zp.nr_zones * sizeof(u64));
++	memset(st->zone_bytes, 0, zns_ftl->zp.nr_zones * sizeof(u64));
++	memset(st->zone_out, 0, zns_ftl->zp.nr_zones * sizeof(u32));
++	memset(st->chan_ios, 0, zns_ftl->ssd->sp.nchs * sizeof(u64));
++	memset(st->chan_bytes, 0, zns_ftl->ssd->sp.nchs * sizeof(u64));
++	memset(st->chan_out, 0, zns_ftl->ssd->sp.nchs * sizeof(u32));
++	st->total_ios = 0;
++	st->total_bytes = 0;
++	st->active_zones = 0;
++	st->max_active_zones = 0;
++	st->active_channels = 0;
++	st->max_active_channels = 0;
++	st->interval_ios = 0;
++	st->interval_bytes = 0;
++	st->interval_sum_zones = 0;
++	st->interval_sum_channels = 0;
++	st->interval_samples = 0;
++	st->interval_max_zones = 0;
++	st->interval_max_channels = 0;
++	st->last_jiffies = jiffies;
++	spin_unlock(&st->lock);
++
++	for (i = 0; i < zns_ftl->ssd->sp.nchs; i++) {
++		atomic64_set(&zns_ftl->ssd->ch[i].stat_ops, 0);
++		atomic64_set(&zns_ftl->ssd->ch[i].stat_bytes, 0);
++		atomic64_set(&zns_ftl->ssd->ch[i].stat_busy_ns, 0);
++	}
+ }
+ 
+ void zns_init_namespace(struct nvmev_ns *ns, uint32_t id, uint64_t size, void *mapped_addr,
+@@ -150,6 +452,7 @@ void zns_init_namespace(struct nvmev_ns *ns, uint32_t id, uint64_t size, void *m
+ 
+ 		/*register io command handler*/
+ 		.proc_io_cmd = zns_proc_nvme_io_cmd,
++		.complete_io_cmd = zns_complete_io_cmd,
+ 	};
+ 	return;
+ }
+@@ -198,10 +501,22 @@ bool zns_proc_nvme_io_cmd(struct nvmev_ns *ns, struct nvmev_request *req, struct
+ 	case nvme_cmd_zone_append:
+ 		if (!zns_write(ns, req, ret))
+ 			return false;
++		if (ret->status == NVME_SC_SUCCESS) {
++			struct zns_ftl *zns_ftl = (struct zns_ftl *)ns->ftls;
++			uint32_t zid = lba_to_zone(zns_ftl, cmd->rw.slba);
++
++			zns_stats_begin(ns, zid, LBA_TO_BYTE(cmd->rw.length + 1));
++		}
+ 		break;
+ 	case nvme_cmd_read:
+ 		if (!zns_read(ns, req, ret))
+ 			return false;
++		if (ret->status == NVME_SC_SUCCESS) {
++			struct zns_ftl *zns_ftl = (struct zns_ftl *)ns->ftls;
++			uint32_t zid = lba_to_zone(zns_ftl, cmd->rw.slba);
++
++			zns_stats_begin(ns, zid, LBA_TO_BYTE(cmd->rw.length + 1));
++		}
+ 		break;
+ 	case nvme_cmd_flush:
+ 		zns_flush(ns, req, ret);
+diff --git a/zns_ftl.h b/zns_ftl.h
+index 094e3bc..98030bc 100644
+--- a/zns_ftl.h
++++ b/zns_ftl.h
+@@ -9,6 +9,8 @@
+ 
+ #define NVMEV_ZNS_DEBUG(string, args...) //printk(KERN_INFO "%s: " string, NVMEV_DRV_NAME, ##args)
+ 
++struct seq_file;
++
+ // Zoned Namespace Command Set Specification Revision 1.1a
+ struct znsparams {
+ 	uint32_t nr_zones;
+@@ -32,6 +34,34 @@ struct zone_resource_info {
+ 	__u32 total_cnt;
+ };
+ 
++struct zns_stats {
++	spinlock_t lock;
++	u64 total_ios;
++	u64 total_bytes;
++
++	u64 *zone_ios;
++	u64 *zone_bytes;
++	u32 *zone_out;
++
++	u64 *chan_ios;
++	u64 *chan_bytes;
++	u32 *chan_out;
++
++	u32 active_zones;
++	u32 max_active_zones;
++	u32 active_channels;
++	u32 max_active_channels;
++
++	u64 interval_ios;
++	u64 interval_bytes;
++	u64 interval_sum_zones;
++	u64 interval_sum_channels;
++	u64 interval_samples;
++	u32 interval_max_zones;
++	u32 interval_max_channels;
++	unsigned long last_jiffies;
++};
++
+ struct zns_ftl {
+ 	struct ssd *ssd;
+ 
+@@ -42,6 +72,8 @@ struct zns_ftl {
+ 	struct buffer *zone_write_buffer;
+ 	struct buffer *zrwa_buffer;
+ 	void *storage_base_addr;
++
++	struct zns_stats stats;
+ };
+ 
+ /* zns internal functions */
+@@ -126,6 +158,14 @@ static inline uint32_t die_to_lun(struct zns_ftl *zns_ftl, uint32_t die)
+ 	return (die) / zns_ftl->ssd->sp.nchs;
+ }
+ 
++static inline uint32_t zns_zone_to_channel(struct zns_ftl *zns_ftl, uint32_t zid)
++{
++	struct ssdparams *spp = &zns_ftl->ssd->sp;
++	uint32_t die = (zid * zns_ftl->zp.dies_per_zone) % spp->tt_luns;
++
++	return die_to_channel(zns_ftl, die);
++}
++
+ static inline uint64_t lba_to_lpn(struct zns_ftl *zns_ftl, uint64_t lba)
+ {
+ 	return lba / zns_ftl->ssd->sp.secs_per_pg;
+@@ -138,6 +178,14 @@ void zns_remove_namespace(struct nvmev_ns *ns);
+ 
+ void zns_zmgmt_recv(struct nvmev_ns *ns, struct nvmev_request *req, struct nvmev_result *ret);
+ void zns_zmgmt_send(struct nvmev_ns *ns, struct nvmev_request *req, struct nvmev_result *ret);
++
++/* parallelism statistics */
++void zns_stats_begin(struct nvmev_ns *ns, uint32_t zid, uint64_t bytes);
++void zns_stats_end(struct nvmev_ns *ns, uint32_t zid);
++void zns_stats_tick(struct nvmev_ns *ns);
++void zns_stats_dump(struct nvmev_ns *ns, struct seq_file *m);
++void zns_stats_reset(struct nvmev_ns *ns);
++void zns_complete_io_cmd(struct nvmev_ns *ns, struct nvme_command *cmd);
+ bool zns_write(struct nvmev_ns *ns, struct nvmev_request *req, struct nvmev_result *ret);
+ bool zns_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvmev_result *ret);
+ bool zns_proc_nvme_io_cmd(struct nvmev_ns *ns, struct nvmev_request *req, struct nvmev_result *ret);
+diff --git a/zns_mgmt_recv.c b/zns_mgmt_recv.c
+index 5a28e4c..af039e1 100644
+--- a/zns_mgmt_recv.c
++++ b/zns_mgmt_recv.c
+@@ -93,7 +93,8 @@ static void __fill_zone_report(struct zns_ftl *zns_ftl, struct nvme_zone_mgmt_re
+ 
+ 	report->nr_zones = nr_zone_to_report;
+ 
+-	memcpy(report->zd, &(zone_descs[start_zid]),
++	memcpy((u8 *)report + offsetof(struct zone_report, zd),
++	       &(zone_descs[start_zid]),
+ 	       sizeof(struct zone_descriptor) * nr_zone_to_report);
+ }
+ 
